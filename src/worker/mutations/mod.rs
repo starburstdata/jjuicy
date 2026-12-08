@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Error, Result};
 use async_trait::async_trait;
+use indexmap::IndexSet;
 use itertools::Itertools;
 use jj_cli::{
     git_util::load_git_import_options,
@@ -408,8 +409,9 @@ impl Mutation for GitPush {
         }
 
         // like `jj git push`, only check commits the remote doesn't already have. excluding just
-        // the pushed bookmark's old position would walk all of history for a new bookmark
-        let mut unpushed_ids = vec![];
+        // the pushed bookmark's old position would walk all of history for a new bookmark. a set,
+        // because pushing to several remotes reaches the same commits from each
+        let mut unpushed_ids = IndexSet::new();
         for (remote_name, bookmark_updates) in &remote_bookmark_updates {
             let new_heads = bookmark_updates
                 .iter()
@@ -422,10 +424,12 @@ impl Mutation for GitPush {
                 .cloned()
                 .chain([ws.repo().store().root_commit_id().clone()])
                 .collect_vec();
-            unpushed_ids.extend(revset::walk_revs(ws.repo(), &new_heads, &old_heads)?.iter());
+            for id in revset::walk_revs(ws.repo(), &new_heads, &old_heads)?.iter() {
+                unpushed_ids.insert(id?);
+            }
         }
 
-        for commit in unpushed_ids.into_iter().commits(ws.repo().store()) {
+        for commit in unpushed_ids.into_iter().map(Ok).commits(ws.repo().store()) {
             let commit = commit?;
             let mut reasons = vec![];
             if commit.description().is_empty() {
@@ -865,7 +869,6 @@ mod tests {
     use jj_lib::ref_name::{RefName, WorkspaceName};
     use jj_lib::str_util::StringMatcher;
     use std::fs;
-    use std::process::Command;
     use tempfile::tempdir;
 
     #[tokio::test]
@@ -1296,20 +1299,16 @@ auto-track = "glob:*.txt"
     async fn push_new_bookmark_skips_commits_already_on_remote() -> Result<()> {
         let repo = mkrepo();
         let remote = tempdir()?;
-        let init_status = Command::new("git")
-            .args(["init", "--bare", "--quiet"])
-            .arg(remote.path())
-            .status()?;
-        assert!(init_status.success(), "git init should succeed");
-        let git_config = repo.path().join(".jj/repo/store/git/config");
-        let config = fs::read_to_string(&git_config)?.replace(
-            "https://example.com/origin.git",
-            remote.path().to_str().unwrap(),
-        );
-        fs::write(&git_config, config)?;
+        gix::init_bare(remote.path())?;
 
         let mut session = WorkerSession::default();
         let mut ws = session.load_workspace(repo.path()).await?;
+        git::set_remote_urls(
+            ws.repo().store(),
+            RemoteName::new("origin"),
+            Some(remote.path().to_str().unwrap()),
+            None,
+        )?;
 
         // origin has an undescribed commit, which must not block pushing a new bookmark on top of it
         let main = ws.resolve_change_id(&revs::main_bookmark())?;
