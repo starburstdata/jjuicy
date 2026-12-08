@@ -317,7 +317,7 @@ impl Mutation for GitPush {
         // determine bookmarks to push, recording the old and new commits
         let mut remote_bookmark_updates: Vec<(&str, Vec<(RefNameBuf, refs::BookmarkPushUpdate)>)> =
             Vec::new();
-        let remote_bookmark_refs: Vec<_> = match &self.refspec {
+        match &self.refspec {
             GitRefspec::AllBookmarks { remote_name } => {
                 let remote_name_ref = RemoteNameBuf::from(remote_name);
                 let mut bookmark_updates = Vec::new();
@@ -335,17 +335,11 @@ impl Mutation for GitPush {
                     }
                 }
                 remote_bookmark_updates.push((remote_name, bookmark_updates));
-
-                ws.view()
-                    .remote_bookmarks(&remote_name_ref)
-                    .map(|(name, remote_ref)| (name.to_owned(), remote_ref))
-                    .collect()
             }
             GitRefspec::AllRemotes { bookmark_ref } => {
                 let bookmark_name = bookmark_ref.as_bookmark()?;
                 let bookmark_name_ref = RefNameBuf::from(bookmark_name);
 
-                let mut remote_bookmark_refs = Vec::new();
                 for (remote_name, group) in ws
                     .view()
                     .all_remote_bookmarks()
@@ -377,12 +371,9 @@ impl Mutation for GitPush {
                                 bookmark_updates.push((RefNameBuf::from(bookmark_name), update))
                             }
                         }
-                        remote_bookmark_refs.push((RefNameBuf::from(bookmark_name), remote_ref));
                     }
                     remote_bookmark_updates.push((remote_name.as_str(), bookmark_updates));
                 }
-
-                remote_bookmark_refs
             }
             GitRefspec::RemoteBookmark {
                 remote_name,
@@ -413,37 +404,28 @@ impl Mutation for GitPush {
                             .push((remote_name, vec![(RefNameBuf::from(bookmark_name), update)]));
                     }
                 }
-
-                vec![(
-                    RefNameBuf::from(bookmark_name),
-                    ws.view().get_remote_bookmark(remote_ref_symbol),
-                )]
-            }
-        };
-
-        // check for conflicts
-        let mut new_heads = vec![];
-        for (_, bookmark_updates) in &mut remote_bookmark_updates {
-            for (_, update) in bookmark_updates {
-                if let Some(new_target) = &update.new_target {
-                    new_heads.push(new_target.clone());
-                }
             }
         }
 
-        let mut old_heads = remote_bookmark_refs
-            .into_iter()
-            .flat_map(|(_, old_head)| old_head.target.added_ids())
-            .cloned()
-            .collect_vec();
-        if old_heads.is_empty() {
-            old_heads.push(ws.repo().store().root_commit_id().clone());
+        // like `jj git push`, only check commits the remote doesn't already have. excluding just
+        // the pushed bookmark's old position would walk all of history for a new bookmark
+        let mut unpushed_ids = vec![];
+        for (remote_name, bookmark_updates) in &remote_bookmark_updates {
+            let new_heads = bookmark_updates
+                .iter()
+                .filter_map(|(_, update)| update.new_target.clone())
+                .collect_vec();
+            let old_heads = ws
+                .view()
+                .remote_bookmarks(RemoteName::new(remote_name))
+                .flat_map(|(_, remote_ref)| remote_ref.target.added_ids())
+                .cloned()
+                .chain([ws.repo().store().root_commit_id().clone()])
+                .collect_vec();
+            unpushed_ids.extend(revset::walk_revs(ws.repo(), &new_heads, &old_heads)?.iter());
         }
 
-        for commit in revset::walk_revs(ws.repo(), &new_heads, &old_heads)?
-            .iter()
-            .commits(ws.repo().store())
-        {
+        for commit in unpushed_ids.into_iter().commits(ws.repo().store()) {
             let commit = commit?;
             let mut reasons = vec![];
             if commit.description().is_empty() {
@@ -879,9 +861,12 @@ mod tests {
     };
     use anyhow::Result;
     use assert_matches::assert_matches;
-    use jj_lib::ref_name::WorkspaceName;
+    use jj_lib::op_store::{RefTarget, RemoteRef, RemoteRefState};
+    use jj_lib::ref_name::{RefName, WorkspaceName};
     use jj_lib::str_util::StringMatcher;
     use std::fs;
+    use std::process::Command;
+    use tempfile::tempdir;
 
     #[tokio::test]
     async fn immutability_of_bookmark() -> Result<()> {
@@ -1303,6 +1288,93 @@ auto-track = "glob:*.txt"
         .execute_unboxed(&mut ws)
         .await?;
         assert_matches!(result, MutationResult::PreconditionError { .. });
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn push_new_bookmark_skips_commits_already_on_remote() -> Result<()> {
+        let repo = mkrepo();
+        let remote = tempdir()?;
+        let init_status = Command::new("git")
+            .args(["init", "--bare", "--quiet"])
+            .arg(remote.path())
+            .status()?;
+        assert!(init_status.success(), "git init should succeed");
+        let git_config = repo.path().join(".jj/repo/store/git/config");
+        let config = fs::read_to_string(&git_config)?.replace(
+            "https://example.com/origin.git",
+            remote.path().to_str().unwrap(),
+        );
+        fs::write(&git_config, config)?;
+
+        let mut session = WorkerSession::default();
+        let mut ws = session.load_workspace(repo.path()).await?;
+
+        // origin has an undescribed commit, which must not block pushing a new bookmark on top of it
+        let main = ws.resolve_change_id(&revs::main_bookmark())?;
+        let mut tx = ws.start_transaction().await?;
+        let upstream = tx
+            .repo_mut()
+            .new_commit(vec![main.id().clone()], main.tree())
+            .set_description("")
+            .write()
+            .await?;
+        let feature = tx
+            .repo_mut()
+            .new_commit(vec![upstream.id().clone()], upstream.tree())
+            .set_description("feature")
+            .set_author(main.author().clone())
+            .set_committer(main.committer().clone())
+            .write()
+            .await?;
+        let wip = tx
+            .repo_mut()
+            .new_commit(vec![feature.id().clone()], feature.tree())
+            .set_description("")
+            .set_author(main.author().clone())
+            .set_committer(main.committer().clone())
+            .write()
+            .await?;
+        tx.repo_mut().set_remote_bookmark(
+            RefName::new("main").to_remote_symbol(RemoteName::new("origin")),
+            RemoteRef {
+                target: RefTarget::normal(upstream.id().clone()),
+                state: RemoteRefState::Tracked,
+            },
+        );
+        tx.repo_mut().set_local_bookmark_target(
+            RefName::new("feature"),
+            RefTarget::normal(feature.id().clone()),
+        );
+        tx.repo_mut()
+            .set_local_bookmark_target(RefName::new("wip"), RefTarget::normal(wip.id().clone()));
+        ws.finish_transaction(tx, "set up push").await?;
+
+        let push = |bookmark_name: &str| GitPush {
+            refspec: GitRefspec::RemoteBookmark {
+                remote_name: "origin".to_owned(),
+                bookmark_ref: StoreRef::LocalBookmark {
+                    bookmark_name: bookmark_name.to_owned(),
+                    has_conflict: false,
+                    is_synced: false,
+                    tracking_remotes: vec![],
+                    available_remotes: 2,
+                    potential_remotes: 2,
+                },
+            },
+            input: None,
+        };
+
+        let result = push("feature").execute_unboxed(&mut ws).await?;
+        assert_matches!(result, MutationResult::Updated { .. });
+
+        // commits the remote lacks are still checked
+        let result = push("wip").execute_unboxed(&mut ws).await?;
+        assert_matches!(
+            result,
+            MutationResult::PreconditionError { message } if message.contains("no description")
+        );
 
         Ok(())
     }
