@@ -9,6 +9,7 @@
 
     type FieldType = "text" | "password" | "url" | "select" | "check";
 
+    // a single choice is the initial value for a text or url field, not a one-option select
     function getType(field: InputField): FieldType {
         if (field.choices.length === 2 && field.choices.includes("true") && field.choices.includes("false")) {
             return "check";
@@ -37,7 +38,12 @@
     let dispatch = createEventDispatcher();
 
     onMount(() => {
-        document.getElementById(`field-${fields[0].label}`)?.focus();
+        let first = document.getElementById(`field-${fields[0].label}`);
+        first?.focus();
+        // so that typing replaces a prefilled value, while arrow keys still allow small edits
+        if (first instanceof HTMLInputElement && (first.type == "text" || first.type == "url")) {
+            first.select();
+        }
     });
 
     function onCancel() {
