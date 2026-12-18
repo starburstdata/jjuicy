@@ -74,9 +74,15 @@ export default class RefMutator {
     };
 
     onRename = async (options?: MutationOptions) => {
-        let response = await getInput("Rename Bookmark", "", ["Bookmark Name"]);
+        // rename is only enabled for local bookmarks (see ContextMenu.svelte and menu.rs)
+        if (this.#ref.type != "LocalBookmark") return;
+        let current_name = this.#ref.bookmark_name;
+        let response = await getInput("Rename Bookmark", "", [{ label: "Bookmark Name", choices: [current_name] }]);
         if (response) {
             let new_name = response["Bookmark Name"];
+            // submitting the prefilled name unchanged would fail with "already exists"
+            let trimmed = new_name.trim();
+            if (trimmed == "" || trimmed == current_name) return;
             mutate<RenameBookmark>("rename_bookmark", {
                 ref: this.#ref,
                 new_name
